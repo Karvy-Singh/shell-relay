@@ -2,9 +2,11 @@ import asyncio
 import io
 import json
 import os
+import signal
 import stat
 import sys
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -12,6 +14,7 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).with_name(".env"))
 
 MAX_BYTES = 256 * 1024
+COMMAND_TIMEOUT = 60
 
 
 class Filesystem:
@@ -101,6 +104,53 @@ class Filesystem:
             raise ValueError("Only UTF-8 text files are supported") from None
 
 
+async def run_command(cmd, cwd):
+    if not cmd.strip():
+        raise ValueError("Enter a shell command.")
+
+    output = bytearray()
+    truncated = False
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as pipe, os.fdopen(write_fd, "wb") as writer:
+        # Own the output pipe so it can be closed even if a detached child keeps it open.
+        reader = asyncio.StreamReader()
+        transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(reader), pipe
+        )
+        try:
+            process = await asyncio.create_subprocess_shell(
+                cmd,
+                cwd=cwd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=writer,
+                stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True,
+            )
+            writer.close()
+            try:
+                async with asyncio.timeout(COMMAND_TIMEOUT):
+                    while chunk := await reader.read(8192):
+                        remaining = MAX_BYTES - len(output)
+                        output.extend(chunk[:remaining])
+                        if len(chunk) > remaining:
+                            truncated = True
+                    status = f"Exit code: {await process.wait()}"
+            except (TimeoutError, asyncio.CancelledError) as exc:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                await process.wait()
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                status = f"Command timed out after {COMMAND_TIMEOUT} seconds."
+        finally:
+            transport.close()
+
+    text = output.decode("utf-8", errors="replace") or "(no output)"
+    if truncated:
+        text += "\n[Output truncated]"
+    return f"{status}\n\n{text}"
+
+
 def main():
     import discord
     from discord import app_commands
@@ -166,6 +216,18 @@ def main():
         ".sql": "sql",
     }
 
+    async def send_output(interaction, output, filename, lang=""):
+        output = output or "(empty file)"
+        # Preserve exact content in an attachment if it cannot fit safely in a fenced block.
+        if len(output.encode("utf-16-le")) // 2 <= 1800 and "```" not in output:
+            await interaction.followup.send(f"```{lang}\n{output}\n```", ephemeral=True)
+        else:
+            await interaction.followup.send(
+                "Output attached.",
+                file=discord.File(io.BytesIO(output.encode()), filename=filename),
+                ephemeral=True,
+            )
+
     async def deliver(interaction, fn, filename="output.txt"):
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
@@ -177,18 +239,7 @@ def main():
                 lang = languages.get(path.suffix.lower(), "")
             else:
                 output, lang = result, ""
-            output = output or "(empty file)"
-            # Preserve exact content in an attachment if it cannot fit safely in a fenced block.
-            if len(output.encode("utf-16-le")) // 2 <= 1800 and "```" not in output:
-                await interaction.followup.send(
-                    f"```{lang}\n{output}\n```", ephemeral=True
-                )
-            else:
-                await interaction.followup.send(
-                    "Output attached.",
-                    file=discord.File(io.BytesIO(output.encode()), filename=filename),
-                    ephemeral=True,
-                )
+            await send_output(interaction, output, filename, lang)
         except (OSError, ValueError, RuntimeError) as exc:
             await interaction.followup.send(
                 f"Cannot complete request: {str(exc)[:500]}", ephemeral=True
@@ -225,6 +276,22 @@ def main():
     )
     async def cat(interaction: discord.Interaction, path: str):
         await deliver(interaction, lambda: fs.cat(path))
+
+    @tree.command(
+        name="run", description="Run a shell command on the laptop", guild=guild
+    )
+    @app_commands.describe(cmd="Shell command to execute")
+    async def run(interaction: discord.Interaction, cmd: str):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            async with lock:
+                cwd = fs.cwd
+            output = await run_command(cmd, cwd)
+            await send_output(interaction, output, "run.txt")
+        except (OSError, ValueError, RuntimeError) as exc:
+            await interaction.followup.send(
+                f"Cannot complete request: {str(exc)[:500]}", ephemeral=True
+            )
 
     client.run(token, log_level=20)
 
